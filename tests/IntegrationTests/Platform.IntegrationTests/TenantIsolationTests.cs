@@ -62,7 +62,7 @@ public class TenantIsolationTests(PostgresFixture fixture)
             await setupContext.SaveChangesAsync();
         }
 
-        // Nenhum SetTenant foi chamado: TenantContextInterceptor não emite SET nenhum, e a
+        // Nenhum SetTenant foi chamado: o interceptor só faz RESET da variável, e a
         // policy de RLS nega qualquer linha por padrão (fail closed) quando o parâmetro de
         // sessão não está definido — IgnoreQueryFilters() isola esse comportamento do filtro
         // C# do EF Core (que nem existe para Tenant, já que ele não implementa IHasTenant).
@@ -71,6 +71,48 @@ public class TenantIsolationTests(PostgresFixture fixture)
         var visibleTenants = await appUserContext.Tenants.IgnoreQueryFilters().ToListAsync();
 
         visibleTenants.Should().BeEmpty("sem app.current_tenant definido, o RLS deve negar todo acesso (fail closed)");
+    }
+
+    /// <summary>
+    /// Reproduz o que um pooler em modo transaction faz: a conexão física volta ao pool SEM
+    /// reset de sessão (<c>No Reset On Close</c>) e é entregue a outro "cliente". Um contexto
+    /// sem tenant não pode herdar o <c>app.current_tenant</c> do anterior — o interceptor tem de
+    /// limpar a variável, e não apenas pular o SET.
+    /// </summary>
+    [Fact]
+    public async Task Rls_WhenSessionIsNotResetBetweenClients_ContextWithoutTenantDoesNotInheritPreviousTenant()
+    {
+        Guid tenantAId;
+
+        await using (var setupContext = TestDbContextFactory.Create(fixture.SuperuserConnectionString))
+        {
+            var tenantA = Tenant.Create("RLS sem herança", CNPJ.Create(TestCnpjGenerator.Generate()).Value).Value;
+            setupContext.Tenants.Add(tenantA);
+            await setupContext.SaveChangesAsync();
+            tenantAId = tenantA.Id.Value;
+        }
+
+        // Pool próprio (Application Name único) com uma única conexão física e sem reset.
+        var shared = new NpgsqlConnectionStringBuilder(fixture.AppUserConnectionString)
+        {
+            Pooling = true,
+            MaxPoolSize = 1,
+            NoResetOnClose = true,
+            ApplicationName = $"sem-heranca-{Guid.NewGuid():N}",
+        }.ConnectionString;
+
+        var tenantContext = new AsyncLocalTenantContext();
+        tenantContext.SetTenant(tenantAId);
+        await using (var withTenant = TestDbContextFactory.Create(shared, tenantContext))
+        {
+            (await withTenant.Tenants.IgnoreQueryFilters().CountAsync()).Should().Be(1, "o próprio tenant é visível");
+        }
+
+        // AsyncLocalTenantContext é ambiente (estático): usa-se um contexto que realmente não tem tenant.
+        await using var withoutTenant = TestDbContextFactory.Create(shared, new NoTenantContext());
+        var visible = await withoutTenant.Tenants.IgnoreQueryFilters().CountAsync();
+
+        visible.Should().Be(0, "sem tenant definido o RLS nega tudo — a conexão reaproveitada não pode carregar o tenant anterior");
     }
 
     [Fact]
@@ -112,4 +154,13 @@ public class TenantIsolationTests(PostgresFixture fixture)
 
         count.Should().Be(1, $"a policy {policyName} deveria existir na tabela {table}");
     }
+}
+
+file sealed class NoTenantContext : Advocacia.BuildingBlocks.Application.Abstractions.ITenantContext
+{
+    public bool HasTenant => false;
+
+    public Guid TenantId => throw new InvalidOperationException("Sem tenant.");
+
+    public void SetTenant(Guid tenantId) => throw new NotSupportedException();
 }

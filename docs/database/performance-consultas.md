@@ -83,9 +83,11 @@ extended do pgbench rejeitou a mensagem múltipla (limite do protocolo, vale par
 
 **Recomendação:** (a) manter conexão direta + pool do Npgsql (já mede melhor e é seguro); (b) se
 for preciso um pooler por limite de conexões no Postgres, usar **modo session**, não transaction;
-(c) se um dia for obrigatório transaction mode, migrar o interceptor para `set_config(..., true)`
-em transação (custo medido acima) e fazer o middleware **negar** a requisição sem tenant em vez de
-pular o `SET`; (d) ideia não testada para economizar o round-trip hoje: prefixar o primeiro comando
+(c) **já aplicado:** sem tenant, o interceptor agora faz `RESET app.current_tenant` em vez de pular
+o `SET` (teste `Rls_WhenSessionIsNotResetBetweenClients_...`, que falha sem a correção); o
+middleware não nega a requisição porque os handlers já recusam `TenantId` nulo e rotas anônimas
+(login, cadastro) legitimamente não têm tenant. Se um dia o modo transaction for obrigatório, falta
+migrar para `set_config(..., true)` em transação (custo medido acima); (d) ideia não testada para economizar o round-trip hoje: prefixar o primeiro comando
 da conexão com o `SET` numa mensagem só (precisa validar como o Npgsql lê o resultado de um comando
 sem linhas à frente do `SELECT`).
 
