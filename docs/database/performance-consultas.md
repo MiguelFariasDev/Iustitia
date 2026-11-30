@@ -38,13 +38,56 @@ segurança, exige superuser — não recomendado sem revisão).
 2. **Paginação**: `OFFSET` fica caro em páginas profundas (`pub_lista_todas_pag200` = 7,9 ms no
    pequeno); *keyset* `(published_on, captured_at) < (@a, @b)` usa o mesmo índice sem custo extra.
 3. **Contagem por página**: `COUNT(*)` a cada página; cachear ou devolver "tem mais" em vez do total.
-4. **`SET app.current_tenant` por abertura de conexão** (`TenantContextInterceptor`) é uma ida e
-   volta extra e **não é seguro com PgBouncer em modo transaction**. Alternativa: `set_config(..., true)`
-   dentro da transação (`SET LOCAL`) ou PgBouncer em modo session.
+4. **`SET app.current_tenant` por abertura de conexão**: medido na seção acima (vazamento com
+   pooler em modo transaction; custo de uma ida e volta por requisição).
 5. **Filtro de tenant `($1 OR tenant_id=$2) AND tenant_id=$3`**: o `OR $1` pode gerar plano genérico
    ruim com *auto-prepare* do Npgsql; avaliar `Max Auto Prepare` baixo ou consultas compiladas só
    para os caminhos quentes (contadores, sino de alertas).
 6. `ExecuteUpdate`/`ExecuteDelete` para operações em massa (ex.: marcar todos os alertas como lidos).
+
+## PgBouncer / pooler em modo transaction (MEDIDO)
+
+O `TenantContextInterceptor` aplica o tenant com `SET app.current_tenant` (escopo de **sessão**) a
+cada abertura de conexão. Testado com PgBouncer 1.22 em `pool_mode = transaction`:
+
+**1. Vazamento entre tenants (falha de segurança).** Com a conexão de servidor compartilhada, um
+cliente que nunca definiu tenant leu as 149.713 linhas do tenant1 definido por outro cliente; o
+cliente seguinte (tenant7) deixou o valor dele para o próximo. O interceptor também *pula* o `SET`
+quando não há tenant (`HasTenant == false`), então uma requisição sem tenant herda o do anterior —
+exatamente o caso em que o RLS deveria falhar fechado. **Não use pooler em modo transaction
+(PgBouncer, Supavisor/Supabase porta 6543) com o interceptor como está.** Hoje o repositório não
+configura nenhum pooler externo (só o pool do Npgsql, que reseta a sessão ao devolver a conexão),
+então o risco é de configuração futura.
+
+**2. Alternativa segura.** `set_config('app.current_tenant', '<guid>', true)` dentro de uma
+transação (escopo local): ao `COMMIT` o valor some, e um cliente seguinte sem tenant enxerga 0 linhas
+(RLS falha fechado). Verificado no mesmo PgBouncer.
+
+**3. Custo (pgbench, 8 clientes, localhost, consulta de ~0,1 ms; 2 rodadas, resultados estáveis):**
+
+| Variante | Latência média | Throughput |
+|---|---|---|
+| Tenant fixo na conexão (referência, sem custo de tenant) | 0,44–0,49 ms | 16–18 mil tps |
+| `SET` por requisição, 2 mensagens (**como hoje**) | 0,77–0,82 ms | ~10 mil tps |
+| `SET` por requisição, 1 mensagem | 0,51 ms | ~15,7 mil tps |
+| Transação + `set_config` local, 4 mensagens (o que o EF faria nas leituras) | 1,36 ms | 5,9 mil tps |
+| Transação + `set_config` local, 1 mensagem, direto | 0,51–0,53 ms | ~15,5 mil tps |
+| Idem via PgBouncer (1 mensagem) | 0,86 ms | ~9,2 mil tps |
+| PgBouncer, 4 mensagens | 2,13 ms | 3,8 mil tps |
+
+Leitura: o custo do `SET` de hoje é **uma ida e volta de rede extra por requisição** (~0,3 ms em
+localhost; em nuvem, com RTT de 1–2 ms entre app e banco, é ~1 RTT por requisição). Mandar tudo numa
+mensagem elimina quase todo o custo, mas o EF não faz isso nativamente: leituras teriam de ganhar uma
+transação explícita (BEGIN + set_config + COMMIT = 3 idas e voltas extras, 1,36 ms), e o modo
+extended do pgbench rejeitou a mensagem múltipla (limite do protocolo, vale para o Npgsql também).
+
+**Recomendação:** (a) manter conexão direta + pool do Npgsql (já mede melhor e é seguro); (b) se
+for preciso um pooler por limite de conexões no Postgres, usar **modo session**, não transaction;
+(c) se um dia for obrigatório transaction mode, migrar o interceptor para `set_config(..., true)`
+em transação (custo medido acima) e fazer o middleware **negar** a requisição sem tenant em vez de
+pular o `SET`; (d) ideia não testada para economizar o round-trip hoje: prefixar o primeiro comando
+da conexão com o `SET` numa mensagem só (precisa validar como o Npgsql lê o resultado de um comando
+sem linhas à frente do `SELECT`).
 
 ## Reproduzir
 
